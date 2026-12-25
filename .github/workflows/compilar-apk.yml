@@ -1,0 +1,92 @@
+name: Compilar APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      # Siempre compila arm-quick, aunque se lance desde otra rama
+      - name: Descargar el codigo
+        uses: actions/checkout@v7
+        with:
+          ref: arm-quick
+
+      # La base se baja del repositorio original, no de este fork
+      - name: Descargar la rama base (arm)
+        run: |
+          git fetch --no-tags --depth 1 https://github.com/zFitness/nx2androidX.git +refs/heads/arm:refs/heads/arm
+          git log -1 --format='arm: %h %s' arm
+          git log -1 --format='arm-quick: %h %s' HEAD
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Instalar el SDK de Android
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.3.13750724"
+
+      # Opcional: si falla, el APK sale igual, con una busqueda mas basica
+      - name: Descargar el modelo de busqueda
+        continue-on-error: true
+        run: python devtools/fetch_memory_model.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Compilar el APK
+        run: |
+          set -o pipefail
+          export DOTNET="$(which dotnet)"
+          bash packaging/android-apk/build_apk.sh release --payload-ref arm --edge-ref HEAD 2>&1 | tee "$RUNNER_TEMP/compilacion.log"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Preparar los archivos
+        run: |
+          ver="$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' android/app/build.gradle.kts)"
+          mkdir -p salida/perfiles
+          cp android/app/build/outputs/apk/release/app-release.apk "salida/nx2arm-v${ver}.apk"
+          cp packaging/android-apk/.cache/profiles/*.zip salida/perfiles/
+          ls -lhR salida
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nx2arm-apk
+          path: salida/*.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nx2arm-perfiles
+          path: salida/perfiles/*.zip
+          if-no-files-found: error
+
+      # Si la compilacion falla, el error queda en la pagina de resumen
+      - name: Mostrar el error
+        if: failure()
+        run: |
+          log="$RUNNER_TEMP/compilacion.log"
+          {
+            echo "## La compilacion ha fallado"
+            echo '```'
+            if [ -s "$log" ]; then tail -n 60 "$log"; else echo "Ha fallado antes de compilar: mira el paso marcado en rojo."; fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
